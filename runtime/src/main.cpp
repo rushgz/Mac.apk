@@ -39,6 +39,8 @@
 #include <sstream>
 #include <thread>
 #include <string>
+#include <charconv>
+#include <string_view>
 #include <vector>
 
 #include <cerrno>       // ESRCH for the install-lock pid-liveness probe
@@ -518,6 +520,26 @@ CliArgs ParseArgs(int argc, char** argv) {
     if (a.android_root.empty()) {
         const char* env = std::getenv("MACAPK_ANDROID_ROOT");
         if (env && *env) a.android_root = env;
+    }
+    // Installed app stubs already pass per-app environment options to execv.
+    // Read the pair here so a new window size needs no replacement stub.
+    // Never combine half an explicit CLI size with a saved dimension.
+    if (!a.width && !a.height && !a.apk.empty() && !std::getenv("MACAPK_SECONDARY_PROCESS")) {
+        if (const char* raw = std::getenv("MACAPK_LAUNCH_SIZE")) {
+            const std::string_view size(raw);
+            const auto split = size.find('x');
+            auto dimension = [](std::string_view s) {
+                int n = 0;
+                const auto end = s.data() + s.size();
+                const auto result = std::from_chars(s.data(), end, n);
+                return result.ec == std::errc{} && result.ptr == end && n >= 160 && n <= 4096 ? n : 0;
+            };
+            if (split != size.npos) {
+                const int w = dimension(size.substr(0, split));
+                const int h = dimension(size.substr(split + 1));
+                if (w && h) { a.width = w; a.height = h; }
+            }
+        }
     }
     return a;
 }

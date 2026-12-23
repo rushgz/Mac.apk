@@ -272,6 +272,27 @@ struct MacApkLauncherApp: App {
 
 // MARK: - Model
 
+/// Initial content size in macOS points. Stored alongside other per-install
+/// options so LaunchServices, the Dock stub and direct runs use the same pair.
+struct AppLaunchSize: Equatable {
+    static let key = "MACAPK_LAUNCH_SIZE"
+    static let range = 160...4096
+    let width: Int
+    let height: Int
+
+    init?(_ value: String?) {
+        guard let parts = value?.split(separator: "x", omittingEmptySubsequences: false),
+              parts.count == 2, parts.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+              let w = Int(parts[0]), let h = Int(parts[1]),
+              Self.range.contains(w), Self.range.contains(h) else { return nil }
+        width = w
+        height = h
+    }
+
+    var value: String { "\(width)x\(height)" }
+    var arguments: [String] { ["--width", String(width), "--height", String(height)] }
+}
+
 // MARK: - Screen size presets
 //
 // Common Android logical resolutions (dp, not physical pixels). Stored
@@ -3025,10 +3046,8 @@ struct LauncherView: View {
                                 Text(preset.label).tag(preset)
                             }
                         }
-                        .help("Starting canvas size, for runs started from THIS window only "
-                            + "(not saved). Installed apps opened from the Dock, Launchpad "
-                            + "or Finder size themselves, and every app window can be "
-                            + "resized like any Mac window.")
+                        .help("Starting size for this session. Right-click an installed app "
+                            + "and choose Launch Size to save a size that takes priority.")
                         Picker("Orientation", selection: $model.selectedOrientation) {
                             ForEach(LauncherOrientation.allCases) { o in
                                 Text(o.label).tag(o)
@@ -4117,6 +4136,16 @@ struct LauncherView: View {
         NSWorkspace.shared.open(url)
     }
 
+    private func launchSize(for app: InstalledApp?) -> AppLaunchSize? {
+        if let size = AppLaunchSize(app?.env[AppLaunchSize.key] ?? model.defaultEnv[AppLaunchSize.key]) {
+            return size
+        }
+        let preset = model.selectedPreset
+        guard !preset.isAuto else { return nil }
+        let landscape = model.selectedOrientation == .landscape
+        return AppLaunchSize(landscape ? "\(preset.height)x\(preset.width)" : "\(preset.width)x\(preset.height)")
+    }
+
     /// Translate the launcher's settings (APK path, screen preset,
     /// orientation, verbose) into the argv expected by macapk-runtime.
     private func runtimeArgs() -> [String] {
@@ -4138,17 +4167,10 @@ struct LauncherView: View {
         // which main.cpp honors literally, so landscape-manifest games
         // (Among Us, Plague Inc) booted in portrait windows. Fixed in
         // v1.0.345 by moving the computation runtime-side.
-        let preset = model.selectedPreset
-        let landscape = (model.selectedOrientation == .landscape)
-
         var args: [String] = ["--apk", apk,
                               "--orientation", model.selectedOrientation.rawValue]
-        if !preset.isAuto {
-            let baseW = preset.width
-            let baseH = preset.height
-            let w = landscape ? max(baseW, baseH) : baseW
-            let h = landscape ? min(baseW, baseH) : baseH
-            args += ["--width", String(w), "--height", String(h)]
+        if let size = launchSize(for: library.apps.first { $0.id == model.selectedAppId }) {
+            args += size.arguments
         }
         if model.verbose { args.append("--verbose") }
         // A bundle-installed app is launched against ITS OWN bundle, exactly as
@@ -4843,6 +4865,15 @@ struct LauncherView: View {
         if let app {
             for (k, v) in app.env { env[k] = v }
             library.noteLaunched(app)
+        }
+        // Existing app stubs forward the environment to the runtime. Explicit
+        // CLI dimensions on the direct path take precedence over this pair.
+        env[AppLaunchSize.key] = launchSize(for: app)?.value
+        // An explicitly selected control panel must supply its own stub and
+        // runtime together, including when testing a development bundle.
+        if env["MACAPK_CANONICAL_APP"] == nil,
+           let source = ProcessInfo.processInfo.environment["MACAPK_CANONICAL_APP"] {
+            env["MACAPK_CANONICAL_APP"] = source
         }
         // The services this app may bind (Play services, Services Framework)
         // run in their own processes, started by the background item on
@@ -6583,6 +6614,62 @@ struct AppDetailSheet: View {
 
 // MARK: - Installed Apps grid
 
+private struct LaunchSizeSheet: View {
+    let app: InstalledApp
+    @ObservedObject var library: InstalledLibrary
+    @Environment(\.dismiss) private var dismiss
+    @State private var width = ""
+    @State private var height = ""
+
+    private var size: AppLaunchSize? { AppLaunchSize("\(width)x\(height)") }
+
+    private func save(_ value: AppLaunchSize?) {
+        let current = library.current(app)
+        var env = current.env
+        env[AppLaunchSize.key] = value?.value
+        library.setEnv(env, for: current)
+        dismiss()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Launch Size").font(.title2.bold())
+            Text(app.label).lineLimit(1)
+            HStack {
+                TextField("Width", text: $width).accessibilityLabel("Width")
+                Button { (width, height) = (height, width) } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                }.help("Swap width and height")
+                TextField("Height", text: $height).accessibilityLabel("Height")
+                Text("pt").foregroundStyle(.secondary)
+                Menu("Presets") {
+                    ForEach(kPhonePresets.filter { !$0.isAuto }) { preset in
+                        Button(preset.label) {
+                            width = preset.argW
+                            height = preset.argH
+                        }
+                    }
+                }.fixedSize()
+            }
+            Text("Enter 160–4096 points per side. Large windows scale down to fit your display. Quit the app and reopen it to apply changes.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Use Default") { save(nil) }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { if let size { save(size) } }
+                    .disabled(size == nil).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24).frame(width: 420)
+        .onAppear {
+            let current = AppLaunchSize(app.env[AppLaunchSize.key])
+            width = current.map { String($0.width) } ?? ""
+            height = current.map { String($0.height) } ?? ""
+        }
+    }
+}
+
 /// Grid of installed apps. Single-click selects (and loads into the
 /// launch slot so the Launch button + Return run it); double-click
 /// launches immediately; right-click for the full action menu.
@@ -6600,6 +6687,7 @@ struct InstalledAppsView: View {
     var onShowDetail: (InstalledApp) -> Void
     @State private var expanded: Bool = true
     @State private var hoveredApp: String? = nil
+    @State private var sizingApp: InstalledApp?
 
     private let tileSize: CGFloat = 80
     private let iconSize: CGFloat = 64
@@ -6611,6 +6699,9 @@ struct InstalledAppsView: View {
         }
         .onAppear {
             library.configure(dataDataRoot: model.arm32AppCacheDir())
+        }
+        .sheet(item: $sizingApp) { app in
+            LaunchSizeSheet(app: app, library: library)
         }
     }
 
@@ -6826,6 +6917,7 @@ struct InstalledAppsView: View {
                 Button("Get Info…") { onShowDetail(app) }
             } else {
                 Button("Launch") { launchApp(app) }
+                Button("Launch Size…") { sizingApp = library.current(app) }
                 Button("Select (don't launch)") { selectApp(app) }
                 Button("Get Info…") { onShowDetail(app) }
             }
@@ -6937,6 +7029,9 @@ struct InstalledAppsView: View {
     private func helpText(_ app: InstalledApp) -> String {
         var s = "\(app.label) (\(app.package))"
         if !app.version.isEmpty { s += "\nversion \(app.version)" }
+        if let size = AppLaunchSize(app.env[AppLaunchSize.key]) {
+            s += "\nLaunch size: \(size.width) × \(size.height) pt"
+        }
         s += "\nClick to select · Double-click to launch"
         return s
     }

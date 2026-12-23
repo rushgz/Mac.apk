@@ -39651,9 +39651,19 @@ extern "C" void __macapk_arm64_glCopyImageSubDataOES(unsigned a, unsigned b, int
     static MacapkCopyImageFn real = reinterpret_cast<MacapkCopyImageFn>(dlsym(RTLD_DEFAULT, "glCopyImageSubDataOES"));
     macapk_copy_image_sub_data(real, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o);
 }
+// AAPCS64 leaves bits above each GLboolean unspecified. Darwin expects
+// the caller to extend narrow arguments. For example an alpha-only write
+// arrived as (0, 0x10000, 0x100, 1), letting ANGLE write green and blue
+// too. Accept full registers here so clang cannot elide the narrowing.
+extern "C" void __macapk_arm64_glColorMask(unsigned r, unsigned g, unsigned b, unsigned a) {
+    using Fn = void(*)(unsigned char, unsigned char, unsigned char, unsigned char);
+    static Fn real = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "glColorMask"));
+    if (real) real(r & 0xffu, g & 0xffu, b & 0xffu, a & 0xffu);
+}
 // eglGetProcAddress routing for the names above (see __macapk_arm64_eglGetProcAddress).
 static void* macapk_aapcs64_slot_proc(const char* name) {
     static const struct { const char* n; void* f; } kTab[] = {
+        {"glColorMask", reinterpret_cast<void*>(&__macapk_arm64_glColorMask)},
         {"glTexSubImage3D", reinterpret_cast<void*>(&__macapk_arm64_glTexSubImage3D)},
         {"glTexSubImage3DOES", reinterpret_cast<void*>(&__macapk_arm64_glTexSubImage3DOES)},
         {"glCompressedTexSubImage3D", reinterpret_cast<void*>(&__macapk_arm64_glCompressedTexSubImage3D)},
@@ -40402,6 +40412,8 @@ static void* macapk_arm64_dlsym_impl(void* handle, const char* name) {
         if (__macapk_elfexec_guest_dlsym(handle, name, &p)) return p;
     }
     if (handle == &g_libegl_marker || handle == &g_libglesv2_marker) {
+        if (std::strcmp(name, "glColorMask") == 0)
+            return reinterpret_cast<void*>(&__macapk_arm64_glColorMask);
         // Route Unity's egl*/gl* lookups to our in-process ANGLE
         // (libEGL.dylib / libGLESv2.dylib export these under the same
         // extern-C names). One exception: eglCreateWindowSurface gets
@@ -43546,11 +43558,15 @@ static bool macapk_system_fonts_remap(const std::string& s, std::string* out) {
         const char* v = std::getenv("MACAPK_SYSTEM_FONTS");
         return !(v && v[0] == '0');
     }();
-    if (!on || s.size() < 8 || s.compare(0, 8, "/system/") != 0) return false;
+    if (!on) return false;
+    // Android's /etc links to /system/etc. Unity opens the short spelling
+    // for its legacy Text fallback. Alias just this file, never host /etc.
+    const bool shortXml = s == "/etc/fonts.xml";
+    if (!shortXml && s.compare(0, 8, "/system/") != 0) return false;
     static const char kXml[] = "/system/etc/fonts.xml";
     static const char kDir[] = "/system/fonts";
     std::string rest;
-    if (s == kXml) {
+    if (shortXml || s == kXml) {
         rest = "/fonts.xml";
     } else if (s.compare(0, sizeof(kDir) - 1, kDir) == 0
                && (s.size() == sizeof(kDir) - 1 || s[sizeof(kDir) - 1] == '/')) {
